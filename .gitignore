@@ -1,0 +1,15 @@
+# Tajné klíče – nikdy necommitovat!
+.env
+credentials.json
+
+# Faktury obsahují osobní údaje (jméno, adresa)
+*.pdf
+
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# Editor / systém
+.vscode/
+.DS_Store
