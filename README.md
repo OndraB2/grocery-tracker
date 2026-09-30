@@ -1,17 +1,22 @@
 # Grocery tracker
 
-Skript, který vezme PDF dodací list z [Rohlík.cz](https://www.rohlik.cz), pomocí OpenAI roztřídí položky do kategorií a zapíše je do Google Sheets. Z tabulky pak jde snadno sledovat, kolik utrácím za ovoce, maso, drogerii atd.
+Skript, který vezme PDF dodací list z [Rohlík.cz](https://www.rohlik.cz), pomocí lokálního AI modelu (Ollama) roztřídí položky do kategorií a zapíše je do Google Sheets. Z tabulky pak jde snadno sledovat, kolik utrácím za ovoce, maso, drogerii atd.
 
 ## Jak to funguje
 
 1. Z PDF se vytáhne text (`pypdf`).
-2. Text se pošle do `gpt-4o-mini`, který vrátí seznam položek s cenou a kategorií.
-3. Množství a jednotku (`ks` / `kg`) nepočítá AI, ale Python z řádku typu `2× 44,90 Kč` nebo `0.520 kg × 39,90 Kč/kg`. Je to spolehlivější.
+2. Položky, množství, jednotky (`ks` / `kg`) a ceny vytáhne Python přímo z textu. Rohlík má pravidelný formát: název, pak řádek typu `2× 44,90 Kč` nebo `0.520 kg × 39,90 Kč/kg` a pod ním cena. Součet položek se porovná s „Cena celkem“ na faktuře, a když nesedí, skript vypíše varování.
+3. AI model dostane jen seznam nových názvů a ke každému vrátí kategorii. Může to být lokální model přes [Ollama](https://ollama.com) nebo OpenAI API, viz [Výběr AI modelu](#výběr-ai-modelu). Produkty, které už v tabulce jsou, převezmou kategorii z nejnovějšího řádku. Když ji tam ručně opravíš, platí oprava i pro další nákupy.
 4. Datum nákupu se bere z faktury („Doručit do: …“).
 5. **Hlídač zdražování:** pro každou položku se spočítá jednotková cena (cena / množství) a porovná se s průměrem všech dřívějších nákupů stejné položky v tabulce.
 6. Všechny položky se připíšou jako nové řádky do tabulky `Grocery_tracker`.
+7. Skript obnoví dva listy s kontingenčními tabulkami **Kategorie × Cena**:
+   - **Podle nákupu:** jeden sloupec pro každý den nákupu,
+   - **Podle měsíce:** útrata za kategorie po obdobích **od 15. do 14. dne dalšího měsíce**. Období se ukládá do sloupce `Období` v listu s daty a začátek jde změnit v konstantě `ZACATEK_OBDOBI`.
 
-Do tabulky se zapisují sloupce **Datum, Název, Kategorie, Množství, Jednotka, Cena (Kč), Trend**.
+   Jsou to nativní kontingenční tabulky Google Sheets, takže se přepočítávají samy i při ruční úpravě dat.
+
+Do tabulky se zapisují sloupce **Datum, Název, Kategorie, Množství, Jednotka, Cena (Kč), Trend, Období**. Řádky jednotlivých nákupů se střídavě podbarvují, aby bylo vidět, kde jeden nákup končí a další začíná.
 
 Sloupec **Trend** je prázdný, pokud se cena změnila o méně než 10 % nebo pokud položka ještě nemá historii. Jinak obsahuje:
 - `⚠️ ZDRAŽENO o 15 % (dříve: 39,90 Kč / kg)`
@@ -37,13 +42,23 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### OpenAI klíč
+### Výběr AI modelu
 
 ```bash
 cp .env.example .env
 ```
 
-Do `.env` doplň svůj klíč z <https://platform.openai.com/api-keys>.
+Model se volí jedním řádkem v `.env`:
+
+```bash
+AI_MODEL=ollama/llama3.2:3b     # lokálně, zdarma
+AI_MODEL=openai/gpt-4o-mini     # OpenAI API, placené
+```
+
+- **Ollama:** nainstaluj [Ollamu](https://ollama.com) a stáhni si model, např. `ollama pull llama3.2:3b`. Na 4GB grafiku se vejdou modely zhruba do 3–4B.
+- **OpenAI:** do `.env` doplň i `OPENAI_API_KEY` z <https://platform.openai.com/api-keys>.
+
+Když `AI_MODEL` chybí, použije se `ollama/llama3.2:3b`.
 
 ### Google Sheets
 
