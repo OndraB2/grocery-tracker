@@ -1,10 +1,14 @@
+import email
+import imaplib
 import json
 import os
 import re
+from email.header import decode_header, make_header
+from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from datetime import date, datetime, timedelta
 import gspread
 from openai import OpenAI
-from pypdf import PdfReader
 from dotenv import load_dotenv
 
 # Načte proměnné ze souboru .env
@@ -31,35 +35,81 @@ else:
     print(f"Chyba: neznámý AI_MODEL '{AI_MODEL}'. Použij 'ollama/<model>' nebo 'openai/<model>'.")
     exit()
 
-def nacti_text_z_pdf(cesta_k_souboru):
-    """Otevře PDF a vytáhne z něj veškerý text."""
+STITEK_ZPRACOVANO = "ROHLIK_PROCESSED"  # sem se přesunou zpracované e-maily
+
+def pripoj_schranku():
+    """Přihlásí se do e-mailové schránky přes IMAP (údaje z .env) a otevře INBOX."""
+    udaje = {nazev: os.getenv(nazev) for nazev in ("EMAIL_USER", "EMAIL_PASS", "IMAP_SERVER")}
+    chybi = [nazev for nazev, hodnota in udaje.items() if not hodnota]
+    if chybi:
+        print(f"Chyba: v souboru .env chybí {', '.join(chybi)}!")
+        exit()
+    print(f"Připojuji se ke schránce {udaje['EMAIL_USER']}...")
+    schranka = imaplib.IMAP4_SSL(udaje["IMAP_SERVER"])
+    schranka.login(udaje["EMAIL_USER"], udaje["EMAIL_PASS"])
+    schranka.select("INBOX")
+    return schranka
+
+class _HtmlNaText(HTMLParser):
+    """Jednoduchý převod HTML na text – blokové tagy dělají nové řádky, skripty a styly pryč."""
+    BLOKOVE = {"br", "p", "div", "tr", "td", "th", "li", "table", "h1", "h2", "h3"}
+
+    def __init__(self):
+        super().__init__()
+        self.casti, self._preskocit = [], 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self._preskocit += 1
+        elif tag in self.BLOKOVE:
+            self.casti.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self._preskocit -= 1
+        elif tag in self.BLOKOVE:
+            self.casti.append("\n")
+
+    def handle_data(self, data):
+        if not self._preskocit:
+            self.casti.append(data)
+
+def text_emailu(msg):
+    """Vrátí čistý text e-mailu – přednostně text/plain, jinak HTML zbavené tagů."""
+    casti = {}
+    for cast in msg.walk():
+        typ = cast.get_content_type()
+        if typ in ("text/plain", "text/html") and typ not in casti and not cast.get_filename():
+            obsah = cast.get_payload(decode=True) or b""
+            casti[typ] = obsah.decode(cast.get_content_charset() or "utf-8", errors="replace")
+    if "text/plain" in casti:
+        return casti["text/plain"]
+    if "text/html" in casti:
+        prevod = _HtmlNaText()
+        prevod.feed(casti["text/html"])
+        return "".join(prevod.casti)
+    return ""
+
+def predmet_emailu(msg):
+    return str(make_header(decode_header(msg.get("Subject", ""))))
+
+def je_rohlik_objednavka(text):
+    """Jen potvrzení objednávky z Rohlíku – ostatních e-mailů se skript nedotkne."""
+    return "rohlik.cz" in text.lower() and "Váš nákup" in text and "Celkem" in text
+
+def najdi_datum_objednavky(text, msg):
+    """Datum doručení ('*po 17. 8. 2026 18:00 - 19:00*'), jinak datum původního
+    (přeposlaného) e-mailu, nakonec datum doručení e-mailu do schránky."""
+    for vzor in (r"\*\w{2} (\d{1,2})\. (\d{1,2})\. (\d{4}) \d{1,2}:\d{2}",
+                 r"Date: \w{2} (\d{1,2})\. (\d{1,2})\. (\d{4})"):
+        nalez = re.search(vzor, text)
+        if nalez:
+            den, mesic, rok = map(int, nalez.groups())
+            return date(rok, mesic, den).isoformat()
     try:
-        reader = PdfReader(cesta_k_souboru)
-        text = ""
-        for page in reader.pages:
-            text += page.extract_text() + "\n"
-        return text
-    except Exception as e:
-        print(f"Chyba při čtení PDF: {e}")
-        return None
-
-def rozparsuj_mnozstvi(radek):
-    """Z řádku typu '2× 44,90 Kč' nebo '0.520 kg × 39,90 Kč/kg' vrátí (množství, jednotka)."""
-    vaha = re.match(r"\s*([\d.,]+)\s*(kg|g|l|ml)\s*×", radek)
-    if vaha:
-        return float(vaha.group(1).replace(",", ".")), vaha.group(2)
-    kusy = re.match(r"\s*(\d+)\s*×", radek)
-    if kusy:
-        return int(kusy.group(1)), "ks"
-    # Bez řádku s '×' (např. tašky, spropitné) bereme jako 1 kus
-    return 1, "ks"
-
-def najdi_datum_nakupu(text_faktury):
-    """Najde datum doručení ('Doručit do: 30.08.2026 19:00'), jinak vrátí dnešek."""
-    nalez = re.search(r"Doručit do:\s*(\d{2}\.\d{2}\.\d{4})", text_faktury)
-    if nalez:
-        return datetime.strptime(nalez.group(1), "%d.%m.%Y").date().isoformat()
-    return date.today().isoformat()
+        return parsedate_to_datetime(msg["Date"]).date().isoformat()
+    except (TypeError, ValueError):
+        return date.today().isoformat()
 
 HLAVICKA = ["Datum", "Název", "Kategorie", "Množství", "Jednotka", "Cena (Kč)", "Trend", "Období"]
 ZACATEK_OBDOBI = 15  # "měsíc" pro přehledy začíná 15. dne a končí 14. dne dalšího měsíce
@@ -210,7 +260,12 @@ def zapis_do_sheets(worksheet, hodnoty, polozky, datum_nakupu):
 
     print(f"Zapisuji {len(radky)} řádků do tabulky...")
     # Všechny řádky najednou – jeden požadavek místo desítek (Google API má limity)
-    worksheet.append_rows(radky, value_input_option="USER_ENTERED")
+    odpoved = worksheet.append_rows(radky, value_input_option="USER_ENTERED")
+
+    # Obarvit právě zapsané řádky (střídání barvy po nákupech)
+    zapsany_rozsah = odpoved["updates"]["updatedRange"].split("!")[-1]
+    barva = barva_nakupu(na_datum(datum_nakupu), poradi_nakupu(hodnoty))
+    worksheet.format(zapsany_rozsah, {"backgroundColor": barva})
     print("Hotovo! Zkontroluj si svůj Google Sheet.")
 
 # Název kategorie -> příklady, které pomůžou AI se zařazením
@@ -228,64 +283,74 @@ KATEGORIE = {
 }
 KATEGORIE_POPLATKU = "Ostatní / Zvířata"
 
-RADEK_MNOZSTVI = re.compile(r"^[\d.,]+\s*(?:kg|g|l|ml)?\s*×")
 RADEK_CENY = re.compile(r"^-?[\d\s\u00a0]+,\d{2}\s*Kč$")
+RADEK_POCTU = re.compile(r"^(\d+)\s*×$")  # celý řádek, '×' bývá i v názvu (38×42 cm)
+RADEK_POPLATKU = re.compile(r"^(.+?)\s+(-?[\d\s\u00a0]+,\d{2})\s*Kč$")
 
 def na_korunu(text):
     """'2 256,17 Kč' -> 2256.17"""
     return float(re.sub(r"[^\d,-]", "", text).replace(",", "."))
 
-def vytahni_polozky(text_faktury):
-    """Z textu Rohlík faktury vytáhne položky bez AI – formát je pravidelný:
-    název (klidně přes víc řádků), řádek s '×', řádek s cenou. Jedna položka může mít
-    víc vážení (např. dvě balení kuřecích řízků) – každé je samostatný řádek."""
-    zacatek = text_faktury.index("Doručené položky") + len("Doručené položky")
-    konec = text_faktury.index("Doprava a platba")
-    radky = [r.strip() for r in text_faktury[zacatek:konec].splitlines()]
-    radky = [r for r in radky if r and not r.startswith("*")]
+def vytahni_polozky_z_emailu(text):
+    """Z potvrzení objednávky vytáhne položky bez AI. Formát je pravidelný:
+    značka a název (klidně přes víc řádků), řádek 'N×', řádek s cenou ZA KUS.
+    Pod položkami jsou poplatky ('Papírové tašky 15,00 Kč') a 'Celkem ...'."""
+    zacatek = text.index("Váš nákup") + len("Váš nákup")
+    konec = text.index("Celkem", zacatek)
+    radky = [r.strip() for r in text[zacatek:konec].splitlines()]
+    radky = [r for r in radky if r and not r.startswith(("<http", "[image"))]
 
-    polozky, nazev_radky, nazev = [], [], ""
+    polozky, nazev_radky = [], []
     i = 0
     while i < len(radky):
-        if RADEK_MNOZSTVI.match(radky[i]) and i + 1 < len(radky) and RADEK_CENY.match(radky[i + 1]):
-            if nazev_radky:
-                nazev = " ".join(nazev_radky)
-                nazev_radky = []
-            mnozstvi, jednotka = rozparsuj_mnozstvi(radky[i])
+        pocet = RADEK_POCTU.match(radky[i])
+        if pocet and nazev_radky and i + 1 < len(radky) and RADEK_CENY.match(radky[i + 1]):
+            mnozstvi = int(pocet.group(1))
             polozky.append({
-                "nazev": nazev,
+                "nazev": " ".join(nazev_radky),
                 "mnozstvi": mnozstvi,
-                "jednotka": jednotka,
-                "cena_celkem": na_korunu(radky[i + 1]),
+                "jednotka": "ks",
+                "cena_celkem": round(mnozstvi * na_korunu(radky[i + 1]), 2),
             })
+            nazev_radky = []
             i += 2
+            continue
+
+        # Poplatky (tašky, doprava, spropitné) – buď 'Papírové tašky 15,00 Kč' na jednom řádku,
+        # nebo (v HTML verzi e-mailu) název a cena na dvou řádcích. Jen nenulové, slevy ne.
+        poplatek = RADEK_POPLATKU.match(radky[i])
+        if RADEK_CENY.match(radky[i]) and nazev_radky:
+            poplatek = (" ".join(nazev_radky), radky[i])
+            nazev_radky = []
+        elif poplatek and not nazev_radky:
+            poplatek = poplatek.groups()
+        else:
+            poplatek = None
+
+        if poplatek:
+            nazev, cena = poplatek[0], na_korunu(poplatek[1])
+            if cena > 0 and not nazev.startswith("Sleva"):
+                polozky.append({
+                    "nazev": nazev,
+                    "mnozstvi": 1,
+                    "jednotka": "ks",
+                    "cena_celkem": cena,
+                    "kategorie": KATEGORIE_POPLATKU,
+                })
         else:
             nazev_radky.append(radky[i])
-            i += 1
-
-    # Poplatky (tašky, doprava, spropitné) – jen ty nenulové, slevy nezapisujeme
-    poplatky = text_faktury[konec + len("Doprava a platba"):text_faktury.index("Cena celkem")]
-    radky = [r.strip() for r in poplatky.splitlines() if r.strip()]
-    for nazev, cena in zip(radky[::2], radky[1::2]):
-        if RADEK_CENY.match(cena) and na_korunu(cena) > 0 and not nazev.startswith("Sleva"):
-            polozky.append({
-                "nazev": nazev,
-                "mnozstvi": 1,
-                "jednotka": "ks",
-                "cena_celkem": na_korunu(cena),
-                "kategorie": KATEGORIE_POPLATKU,
-            })
+        i += 1
     return polozky
 
-def zkontroluj_soucet(polozky, text_faktury):
-    """Porovná součet položek s 'Cena celkem' na faktuře – odhalí, kdyby se něco nenačetlo."""
-    nalez = re.search(r"Cena celkem\s*(-?[\d\s\u00a0]+,\d{2})\s*Kč", text_faktury)
+def zkontroluj_soucet(polozky, text):
+    """Porovná součet položek s 'Cena celkem' v e-mailu – odhalí, kdyby se něco nenačetlo."""
+    nalez = re.search(r"Celkem\D*?(-?\d[\d \u00a0]*,\d{2})\s*Kč", text)
     if not nalez:
         return
-    na_fakture = na_korunu(nalez.group(1))
+    v_emailu = na_korunu(nalez.group(1))
     soucet = round(sum(p["cena_celkem"] for p in polozky), 2)
-    if abs(soucet - na_fakture) > 0.01:
-        print(f"⚠️ Pozor: součet položek {soucet} Kč nesedí s fakturou ({na_fakture} Kč)!")
+    if abs(soucet - v_emailu) > 0.01:
+        print(f"⚠️ Pozor: součet položek {soucet} Kč nesedí s e-mailem ({v_emailu} Kč)!")
     else:
         print(f"Kontrola součtu OK: {soucet} Kč")
 
@@ -323,30 +388,58 @@ def aktualizuj_prehledy(worksheet):
     sh.batch_update({"requests": requests})
     print(f"Přehledy aktualizovány: {', '.join(PREHLEDY)}")
 
-# Každý druhý nákup (den) dostane podbarvení, ať jde vidět, kde jeden končí a další začíná
-PRAVIDLO_NAKUPU = "=ISODD(COUNTUNIQUE($A$2:$A2))"
+# Každý druhý nákup (den) dostane podbarvení, ať jde vidět, kde jeden končí a další začíná.
+# Barvu nastavuje skript při zápisu – tabulka nic nepřepočítává, takže zůstane rychlá i s tisíci řádků.
+BARVA_NAKUPU = {"red": 0.89, "green": 0.93, "blue": 0.98}
+BEZ_BARVY = {"red": 1, "green": 1, "blue": 1}
+STARE_PRAVIDLO_NAKUPU = "=ISODD(COUNTUNIQUE($A$2:$A2))"  # dřívější podmíněné formátování
+
+def poradi_nakupu(hodnoty):
+    """Seznam dnů nákupů v pořadí, v jakém jsou v tabulce."""
+    if not hodnoty or "Datum" not in hodnoty[0]:
+        return []
+    i_datum = hodnoty[0].index("Datum")
+    return list(dict.fromkeys(na_datum(radek[i_datum]) for radek in hodnoty[1:] if radek))
+
+def barva_nakupu(datum, poradi):
+    """Sudý nákup (1., 3., 5. …) podbarvený, lichý bílý. Druhý e-mail ze stejného dne dostane stejnou barvu."""
+    index = poradi.index(datum) if datum in poradi else len(poradi)
+    return BARVA_NAKUPU if index % 2 == 0 else BEZ_BARVY
 
 def nastav_vzhled(worksheet):
-    """Přidá do listu s daty podmíněné formátování střídající barvu po nákupech (jen jednou)."""
+    """Jednorázový převod: smaže staré podmíněné formátování a obarví dosavadní řádky napevno."""
     sh = worksheet.spreadsheet
     metadata = sh.fetch_sheet_metadata({"fields": "sheets(properties(sheetId),conditionalFormats)"})
-    for list_dat in metadata["sheets"]:
-        if list_dat["properties"]["sheetId"] != worksheet.id:
-            continue
-        for pravidlo in list_dat.get("conditionalFormats", []):
-            hodnoty = pravidlo.get("booleanRule", {}).get("condition", {}).get("values", [])
-            if any(h.get("userEnteredValue") == PRAVIDLO_NAKUPU for h in hodnoty):
-                return  # už je nastaveno
+    list_dat = next(l for l in metadata["sheets"] if l["properties"]["sheetId"] == worksheet.id)
+    stara = [
+        i for i, pravidlo in enumerate(list_dat.get("conditionalFormats", []))
+        if any(h.get("userEnteredValue") == STARE_PRAVIDLO_NAKUPU
+               for h in pravidlo.get("booleanRule", {}).get("condition", {}).get("values", []))
+    ]
+    if not stara:
+        return
 
-    sh.batch_update({"requests": [{"addConditionalFormatRule": {"index": 0, "rule": {
-        "ranges": [{"sheetId": worksheet.id, "startRowIndex": 1,
-                    "startColumnIndex": 0, "endColumnIndex": len(HLAVICKA)}],
-        "booleanRule": {
-            "condition": {"type": "CUSTOM_FORMULA", "values": [{"userEnteredValue": PRAVIDLO_NAKUPU}]},
-            "format": {"backgroundColor": {"red": 0.89, "green": 0.93, "blue": 0.98}},
-        },
-    }}}]})
-    print("Nastaveno střídavé podbarvení nákupů")
+    # Mazat od konce, ať se indexy zbylých pravidel neposunou
+    sh.batch_update({"requests": [
+        {"deleteConditionalFormatRule": {"sheetId": worksheet.id, "index": i}} for i in reversed(stara)
+    ]})
+
+    hodnoty = worksheet.get_all_values(value_render_option="UNFORMATTED_VALUE")
+    poradi = poradi_nakupu(hodnoty)
+    i_datum = hodnoty[0].index("Datum")
+    posledni_sloupec = gspread.utils.rowcol_to_a1(1, len(HLAVICKA))[:-1]
+    formaty, zacatek = [], 2
+    for cislo_radku in range(2, len(hodnoty) + 2):
+        konec_useku = cislo_radku == len(hodnoty) + 1 or (
+            cislo_radku > 2 and na_datum(hodnoty[cislo_radku - 1][i_datum]) != na_datum(hodnoty[zacatek - 1][i_datum]))
+        if konec_useku:
+            datum = na_datum(hodnoty[zacatek - 1][i_datum])
+            formaty.append({"range": f"A{zacatek}:{posledni_sloupec}{cislo_radku - 1}",
+                            "format": {"backgroundColor": barva_nakupu(datum, poradi)}})
+            zacatek = cislo_radku
+    if formaty:
+        worksheet.batch_format(formaty)
+    print(f"Podbarvení nákupů převedeno na pevné barvy ({len(poradi)} nákupů)")
 
 def kategorizuj_nazvy(nazvy):
     """Pošle AI jen seznam názvů produktů a vrátí {název: kategorie}."""
@@ -400,12 +493,10 @@ Pro každý očíslovaný produkt vrať jeho číslo ('id') a přesný název ka
         if isinstance(v.get("id"), int) and 1 <= v["id"] <= len(nazvy) and v.get("kategorie") in KATEGORIE
     }
 
-def kategorizuj_nakup(text_faktury, znama_kategorie=None):
-    """Vytáhne položky z faktury (Python) a zařadí je do kategorií. Produkty, které už
-    jsou v tabulce, převezmou kategorii odtamtud – AI dostane jen ty nové."""
+def kategorizuj_nakup(polozky, znama_kategorie=None):
+    """Zařadí položky do kategorií. Produkty, které už jsou v tabulce,
+    převezmou kategorii odtamtud – AI dostane jen názvy těch nových."""
     znama_kategorie = znama_kategorie or {}
-    polozky = vytahni_polozky(text_faktury)
-    zkontroluj_soucet(polozky, text_faktury)
 
     for polozka in polozky:
         znama = znama_kategorie.get(normalizuj_nazev(polozka["nazev"]))
@@ -414,7 +505,7 @@ def kategorizuj_nakup(text_faktury, znama_kategorie=None):
     pocet_znamych = sum(1 for p in polozky if "kategorie" in p)
     print(f"Kategorie z tabulky: {pocet_znamych} položek, nových k zařazení: {len(polozky) - pocet_znamych}")
 
-    # Každý název stačí poslat jednou (např. dvě vážení kuřecích řízků)
+    # Každý název stačí poslat jednou
     nazvy = list(dict.fromkeys(p["nazev"] for p in polozky if "kategorie" not in p))
     kategorie = kategorizuj_nazvy(nazvy)
     for polozka in polozky:
@@ -422,23 +513,53 @@ def kategorizuj_nakup(text_faktury, znama_kategorie=None):
             # Co AI nezařadí, spadne do Ostatní – ať se položka neztratí
             polozka["kategorie"] = kategorie.get(polozka["nazev"], KATEGORIE_POPLATKU)
 
-    return {"polozky": polozky}
+    return polozky
+
+def zpracuj_email(msg):
+    """Zpracuje jedno potvrzení objednávky a zapíše ho do tabulky. Vrací worksheet."""
+    text = text_emailu(msg)
+    polozky = vytahni_polozky_z_emailu(text)
+    if not polozky:
+        raise ValueError("v e-mailu se nenašly žádné položky")
+    zkontroluj_soucet(polozky, text)
+
+    worksheet, hodnoty = otevri_tabulku()  # pro každý e-mail znovu – vidí i předchozí nákup
+    kategorizuj_nakup(polozky, nacti_znama_kategorie(hodnoty))
+
+    print("\n--- VÝSLEDEK KATEGORIZACE ---")
+    print(json.dumps(polozky, indent=4, ensure_ascii=False))
+
+    zapis_do_sheets(worksheet, hodnoty, polozky, najdi_datum_objednavky(text, msg))
+    return worksheet
 
 if __name__ == "__main__":
-    # Zde zadej název souboru s tvou staženou fakturou
-    nazev_souboru = "faktura.pdf"
+    schranka = pripoj_schranku()
+    uids = schranka.uid("SEARCH", None, "UNSEEN")[1][0].split()
+    print(f"Nepřečtených e-mailů: {len(uids)}")
 
-    print(f"Zpracovávám soubor: {nazev_souboru}")
-    text = nacti_text_z_pdf(nazev_souboru)
+    worksheet = None
+    for uid in uids:
+        # BODY.PEEK = načíst e-mail, aniž by se označil jako přečtený
+        msg = email.message_from_bytes(schranka.uid("FETCH", uid, "(BODY.PEEK[])")[1][0][1])
+        predmet = predmet_emailu(msg)
+        if not je_rohlik_objednavka(text_emailu(msg)):
+            print(f"Přeskakuji (není objednávka z Rohlíku): {predmet}")
+            continue
 
-    if text:
-        worksheet, hodnoty = otevri_tabulku()
-        vysledek_json = kategorizuj_nakup(text, nacti_znama_kategorie(hodnoty))
+        print(f"\n=== Zpracovávám: {predmet} ===")
+        try:
+            worksheet = zpracuj_email(msg)
+        except Exception as chyba:
+            print(f"❌ Chyba, e-mail nechávám nepřečtený v INBOX: {chyba}")
+            continue
 
-        # Hezké vypsání výsledku do konzole
-        print("\n--- VÝSLEDEK KATEGORIZACE ---")
-        print(json.dumps(vysledek_json, indent=4, ensure_ascii=False))
+        # Až po úspěšném zápisu: označit jako přečtený a přesunout pod štítek
+        schranka.uid("STORE", uid, "+FLAGS", "(\\Seen)")
+        schranka.create(STITEK_ZPRACOVANO)  # když štítek už existuje, jen vrátí chybu – nevadí
+        schranka.uid("MOVE", uid, STITEK_ZPRACOVANO)
+        print(f"E-mail označen jako přečtený a přesunut do {STITEK_ZPRACOVANO}")
 
-        zapis_do_sheets(worksheet, hodnoty, vysledek_json.get("polozky", []), najdi_datum_nakupu(text))
+    if worksheet:
         nastav_vzhled(worksheet)
         aktualizuj_prehledy(worksheet)
+    schranka.logout()
