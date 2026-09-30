@@ -1,0 +1,4 @@
+gspread==6.2.1
+openai==3.22.1
+pypdf==6.19.0
+python-dotenv==1.2.3
