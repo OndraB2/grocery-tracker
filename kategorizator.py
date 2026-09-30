@@ -49,27 +49,99 @@ def najdi_datum_nakupu(text_faktury):
         return datetime.strptime(nalez.group(1), "%d.%m.%Y").date().isoformat()
     return date.today().isoformat()
 
+HLAVICKA = ["Datum", "Název", "Kategorie", "Množství", "Jednotka", "Cena (Kč)", "Trend"]
+HRANICE_ZMENY = 10  # v %, od kolika se hlásí zdražení / zlevnění
+
+def normalizuj_nazev(nazev):
+    """Sjednotí název pro porovnávání – malá písmena, jedna mezera mezi slovy."""
+    return " ".join(str(nazev).lower().split())
+
+def na_cislo(hodnota):
+    """Převede buňku z tabulky na číslo (i když je to text s desetinnou čárkou)."""
+    try:
+        return float(str(hodnota).replace(",", ".").replace(" ", ""))
+    except ValueError:
+        return None
+
+def nacti_historii(hodnoty):
+    """Z dat listu (včetně hlavičky) udělá {(název, jednotka): [jednotkové ceny]}."""
+    if not hodnoty:
+        return {}
+    hlavicka = hodnoty[0]
+    try:
+        i_nazev = hlavicka.index("Název")
+        i_mnozstvi = hlavicka.index("Množství")
+        i_jednotka = hlavicka.index("Jednotka")
+        i_cena = hlavicka.index("Cena (Kč)")
+    except ValueError:
+        print("Upozornění: v hlavičce chybí některý sloupec, hlídač zdražování se přeskočí.")
+        return {}
+
+    historie = {}
+    for radek in hodnoty[1:]:
+        radek = list(radek) + [""] * (len(hlavicka) - len(radek))
+        mnozstvi = na_cislo(radek[i_mnozstvi])
+        cena = na_cislo(radek[i_cena])
+        if not mnozstvi or cena is None:
+            continue
+        klic = (normalizuj_nazev(radek[i_nazev]), str(radek[i_jednotka]).strip())
+        historie.setdefault(klic, []).append(cena / mnozstvi)
+    return historie
+
+def spocitej_trend(cena, mnozstvi, jednotka, historie_cen):
+    """Porovná jednotkovou cenu s historickým průměrem a vrátí text do sloupce Trend."""
+    if not historie_cen or not mnozstvi or cena is None:
+        return ""
+    aktualni = cena / mnozstvi
+    prumer = sum(historie_cen) / len(historie_cen)
+    if prumer <= 0:
+        return ""
+    zmena = (aktualni - prumer) / prumer * 100
+    if zmena > HRANICE_ZMENY:
+        drive = f"{prumer:.2f}".replace(".", ",")
+        return f"⚠️ ZDRAŽENO o {round(zmena)} % (dříve: {drive} Kč / {jednotka})"
+    if zmena < -HRANICE_ZMENY:
+        return f"📉 ZLEVNĚNO o {round(-zmena)} %"
+    return ""
+
 def zapis_do_sheets(polozky, datum_nakupu):
     """Zapíše položky jako nové řádky do Google Sheets tabulky 'Grocery_tracker'."""
     print("Připojuji se ke Google Sheets...")
     gc = gspread.service_account(filename="credentials.json")
     worksheet = gc.open("Grocery_tracker").sheet1
 
-    # Prázdná tabulka dostane nejdřív hlavičku
-    if not worksheet.get_all_values():
-        worksheet.append_row(["Datum", "Název", "Kategorie", "Množství", "Jednotka", "Cena (Kč)"])
+    # Historii načteme PŘED zápisem, aby se nový nákup neporovnával sám se sebou
+    hodnoty = worksheet.get_all_values(value_render_option="UNFORMATTED_VALUE")
 
-    radky = [
-        [
+    if not hodnoty:
+        # Prázdná tabulka dostane nejdřív hlavičku
+        worksheet.append_row(HLAVICKA)
+    elif "Trend" not in hodnoty[0]:
+        # Starší tabulka bez sloupce Trend – doplníme hlavičku do 7. sloupce
+        worksheet.update_cell(1, 7, "Trend")
+
+    historie = nacti_historii(hodnoty)
+
+    radky = []
+    for polozka in polozky:
+        mnozstvi = polozka.get("mnozstvi", "")
+        jednotka = polozka.get("jednotka", "")
+        cena = polozka.get("cena_celkem", "")
+        klic = (normalizuj_nazev(polozka.get("nazev", "")), jednotka)
+        radky.append([
             datum_nakupu,
             polozka.get("nazev", ""),
             polozka.get("kategorie", ""),
-            polozka.get("mnozstvi", ""),
-            polozka.get("jednotka", ""),
-            polozka.get("cena_celkem", ""),
-        ]
-        for polozka in polozky
-    ]
+            mnozstvi,
+            jednotka,
+            cena,
+            spocitej_trend(na_cislo(cena), na_cislo(mnozstvi), jednotka, historie.get(klic)),
+        ])
+
+    zmeny = [radek for radek in radky if radek[6]]
+    print(f"Hlídač zdražování: {len(zmeny)} položek se změnou ceny o více než {HRANICE_ZMENY} %")
+    for radek in zmeny:
+        print(f"  {radek[1]}: {radek[6]}")
 
     print(f"Zapisuji {len(radky)} řádků do tabulky...")
     # Všechny řádky najednou – jeden požadavek místo desítek (Google API má limity)
@@ -113,6 +185,8 @@ def kategorizuj_nakup(text_faktury):
 
     Vrať výsledek STRIKTNĚ jako JSON objekt, který obsahuje klíč 'polozky'.
     Hodnotou bude pole objektů s klíči: 'nazev', 'radek_mnozstvi', 'cena_celkem' (jako číslo), 'kategorie'.
+    'nazev' je PŘESNÁ kopie názvu produktu z faktury – nic nezkracuj ani neupravuj
+    (u názvů přes více řádků spoj řádky jednou mezerou).
     'radek_mnozstvi' je PŘESNÁ kopie řádku se znakem '×' pod názvem položky, např. "2× 44,90 Kč"
     nebo "0.520 kg × 39,90 Kč/kg". Nic v něm neupravuj ani nepřepočítávej.
     Poplatky takový řádek nemají, u nich dej 'radek_mnozstvi' prázdný řetězec.

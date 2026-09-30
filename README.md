@@ -8,9 +8,16 @@ Skript, který vezme PDF dodací list z [Rohlík.cz](https://www.rohlik.cz), pom
 2. Text se pošle do `gpt-4o-mini`, který vrátí seznam položek s cenou a kategorií.
 3. Množství a jednotku (`ks` / `kg`) nepočítá AI, ale Python z řádku typu `2× 44,90 Kč` nebo `0.520 kg × 39,90 Kč/kg`. Je to spolehlivější.
 4. Datum nákupu se bere z faktury („Doručit do: …“).
-5. Všechny položky se připíšou jako nové řádky do tabulky `Grocery_tracker`.
+5. **Hlídač zdražování:** pro každou položku se spočítá jednotková cena (cena / množství) a porovná se s průměrem všech dřívějších nákupů stejné položky v tabulce.
+6. Všechny položky se připíšou jako nové řádky do tabulky `Grocery_tracker`.
 
-Do tabulky se zapisují sloupce **Datum, Název, Kategorie, Množství, Jednotka, Cena (Kč)**.
+Do tabulky se zapisují sloupce **Datum, Název, Kategorie, Množství, Jednotka, Cena (Kč), Trend**.
+
+Sloupec **Trend** je prázdný, pokud se cena změnila o méně než 10 % nebo pokud položka ještě nemá historii. Jinak obsahuje:
+- `⚠️ ZDRAŽENO o 15 % (dříve: 39,90 Kč / kg)`
+- `📉 ZLEVNĚNO o 12 %`
+
+Položky se párují podle názvu a jednotky. Cenu za kus a cenu za kilo nelze porovnat, takže se nesrovnávají. Hranici 10 % jde změnit v konstantě `HRANICE_ZMENY`.
 
 ### Kategorie
 
