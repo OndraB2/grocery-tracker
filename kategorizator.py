@@ -283,76 +283,61 @@ KATEGORIE = {
 }
 KATEGORIE_POPLATKU = "Ostatní / Zvířata"
 
-RADEK_CENY = re.compile(r"^-?[\d\s\u00a0]+,\d{2}\s*Kč$")
-RADEK_POCTU = re.compile(r"^(\d+)\s*×$")  # celý řádek, '×' bývá i v názvu (38×42 cm)
-RADEK_POPLATKU = re.compile(r"^(.+?)\s+(-?[\d\s\u00a0]+,\d{2})\s*Kč$")
+# Položka: '2× 44,90 Kč' (cena ZA KUS). Musí následovat cena s Kč, takže '38×42 cm' v názvu nevadí.
+POLOZKA = re.compile(r"(\d+)\s*×\s*(\d[\d \u00a0]*,\d{2})\s*Kč")
+POPLATEK = re.compile(r"([^\d,]+?)\s*(-?\d[\d \u00a0]*,\d{2})\s*Kč")
+ODKAZY = re.compile(r"<https?://[^>]*>|\[https?://[^\]]*\]|\[image:[^\]]*\]")
 
 def na_korunu(text):
     """'2 256,17 Kč' -> 2256.17"""
     return float(re.sub(r"[^\d,-]", "", text).replace(",", "."))
 
 def vytahni_polozky_z_emailu(text):
-    """Z potvrzení objednávky vytáhne položky bez AI. Formát je pravidelný:
-    značka a název (klidně přes víc řádků), řádek 'N×', řádek s cenou ZA KUS.
-    Pod položkami jsou poplatky ('Papírové tašky 15,00 Kč') a 'Celkem ...'."""
+    """Z potvrzení objednávky vytáhne položky bez AI.
+    Rohlík posílá text různě zalomený (přeposlaný e-mail má položky po řádcích, přímý
+    e-mail vše na pár dlouhých řádcích s odkazy v textu), proto se nejdřív odstraní
+    odkazy a obrázky a text se slije do jednoho řádku. Pak platí: název, 'N×', cena za kus.
+    Za poslední položkou jsou poplatky ('Papírové tašky 15,00 Kč') a pak 'Celkem'."""
     zacatek = text.index("Váš nákup") + len("Váš nákup")
     konec = text.index("Celkem", zacatek)
-    radky = [r.strip() for r in text[zacatek:konec].splitlines()]
-    radky = [r for r in radky if r and not r.startswith(("<http", "[image"))]
+    usek = " ".join(ODKAZY.sub(" ", text[zacatek:konec]).split())
 
-    polozky, nazev_radky = [], []
-    i = 0
-    while i < len(radky):
-        pocet = RADEK_POCTU.match(radky[i])
-        if pocet and nazev_radky and i + 1 < len(radky) and RADEK_CENY.match(radky[i + 1]):
-            mnozstvi = int(pocet.group(1))
+    polozky, pozice = [], 0
+    for nalez in POLOZKA.finditer(usek):
+        nazev = usek[pozice:nalez.start()].strip()
+        mnozstvi = int(nalez.group(1))
+        polozky.append({
+            "nazev": nazev,
+            "mnozstvi": mnozstvi,
+            "jednotka": "ks",
+            "cena_celkem": round(mnozstvi * na_korunu(nalez.group(2)), 2),
+        })
+        pozice = nalez.end()
+
+    # Poplatky (tašky, doprava, spropitné) – jen nenulové, slevy nezapisujeme
+    for nalez in POPLATEK.finditer(usek[pozice:]):
+        nazev, cena = nalez.group(1).strip(), na_korunu(nalez.group(2))
+        if cena > 0 and not nazev.startswith("Sleva"):
             polozky.append({
-                "nazev": " ".join(nazev_radky),
-                "mnozstvi": mnozstvi,
+                "nazev": nazev,
+                "mnozstvi": 1,
                 "jednotka": "ks",
-                "cena_celkem": round(mnozstvi * na_korunu(radky[i + 1]), 2),
+                "cena_celkem": cena,
+                "kategorie": KATEGORIE_POPLATKU,
             })
-            nazev_radky = []
-            i += 2
-            continue
-
-        # Poplatky (tašky, doprava, spropitné) – buď 'Papírové tašky 15,00 Kč' na jednom řádku,
-        # nebo (v HTML verzi e-mailu) název a cena na dvou řádcích. Jen nenulové, slevy ne.
-        poplatek = RADEK_POPLATKU.match(radky[i])
-        if RADEK_CENY.match(radky[i]) and nazev_radky:
-            poplatek = (" ".join(nazev_radky), radky[i])
-            nazev_radky = []
-        elif poplatek and not nazev_radky:
-            poplatek = poplatek.groups()
-        else:
-            poplatek = None
-
-        if poplatek:
-            nazev, cena = poplatek[0], na_korunu(poplatek[1])
-            if cena > 0 and not nazev.startswith("Sleva"):
-                polozky.append({
-                    "nazev": nazev,
-                    "mnozstvi": 1,
-                    "jednotka": "ks",
-                    "cena_celkem": cena,
-                    "kategorie": KATEGORIE_POPLATKU,
-                })
-        else:
-            nazev_radky.append(radky[i])
-        i += 1
     return polozky
 
 def zkontroluj_soucet(polozky, text):
-    """Porovná součet položek s 'Cena celkem' v e-mailu – odhalí, kdyby se něco nenačetlo."""
+    """Porovná součet položek s 'Celkem' v e-mailu. Když nesedí, vyhodí chybu –
+    radši nic nezapsat, než zapsat nesmysl (e-mail pak zůstane nepřečtený v INBOX)."""
     nalez = re.search(r"Celkem\D*?(-?\d[\d \u00a0]*,\d{2})\s*Kč", text)
     if not nalez:
-        return
+        raise ValueError("v e-mailu chybí 'Celkem', nejde ověřit součet")
     v_emailu = na_korunu(nalez.group(1))
     soucet = round(sum(p["cena_celkem"] for p in polozky), 2)
     if abs(soucet - v_emailu) > 0.01:
-        print(f"⚠️ Pozor: součet položek {soucet} Kč nesedí s e-mailem ({v_emailu} Kč)!")
-    else:
-        print(f"Kontrola součtu OK: {soucet} Kč")
+        raise ValueError(f"součet položek {soucet} Kč nesedí s e-mailem ({v_emailu} Kč)")
+    print(f"Kontrola součtu OK: {soucet} Kč")
 
 PREHLEDY = {
     "Podle nákupu": "Datum",   # sloupec pro každý den nákupu
